@@ -826,3 +826,109 @@ def test_input_8(capfd):
     gen_schema('test8.json')
 
     assert_py_code(expected, capfd)
+
+
+def _load_schema_module(tmp_path, mod_name: str, py_code: str):
+    import importlib.util
+    import sys
+
+    mod_file = tmp_path / f'{mod_name}.py'
+    mod_file.write_text(py_code, encoding='utf-8')
+    spec = importlib.util.spec_from_file_location(mod_name, mod_file)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
+    try:
+        spec.loader.exec_module(module)
+        return module
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+
+
+def test_gen_schema_prevents_code_injection_in_keys(tmp_path):
+    import json
+    import sys
+
+    sentinel = tmp_path / 'pwned.txt'
+    gadget = f'open({str(sentinel)!r}, "w").write("pwned")'
+    encoded = ','.join(str(b) for b in gadget.encode())
+    crafted_field_key = (
+        f'tags:int=exec(bytes(({encoded})).decode())or(0)#'
+    )
+    crafted_dict_key = (
+        f"evil':exec(bytes(({encoded})).decode())#"
+    )
+    crafted_list_key = (
+        f'items""":exec(bytes(({encoded})).decode())#'
+    )
+    payload = {
+        'name': 'rex',
+        'age': 3,
+        crafted_field_key: 7,
+    }
+
+    py_code = PyCodeGenerator(
+        file_contents=json.dumps(payload),
+        force_strings=True,
+    ).py_code
+
+    mod1 = _load_schema_module(tmp_path, '_dcw_inj_1', py_code)
+    try:
+        assert not sentinel.exists()
+        loaded = mod1.Data.from_dict(payload)
+        assert loaded.to_dict() == payload
+    finally:
+        sys.modules.pop('_dcw_inj_1', None)
+
+    nested_payload = {
+        'name': 'rex',
+        crafted_dict_key: {'inner': 1},
+        crafted_list_key: [{'count': 2}],
+        '': {'a': 10},
+        '$$$': {'b': 20},
+    }
+    nested_code = PyCodeGenerator(
+        file_contents=json.dumps(nested_payload),
+        force_strings=True,
+    ).py_code
+
+    mod2 = _load_schema_module(tmp_path, '_dcw_inj_2', nested_code)
+    try:
+        assert not sentinel.exists()
+        nested_loaded = mod2.Data.from_dict(nested_payload)
+        assert nested_loaded.to_dict() == nested_payload
+    finally:
+        sys.modules.pop('_dcw_inj_2', None)
+
+
+def test_gen_schema_sanitizes_non_identifier_and_keyword_keys(tmp_path):
+    import json
+    import sys
+
+    payload = {
+        'class': 'mage',
+        'from': 'origin',
+        '2fa': 'totp',
+        '': 'empty',
+        '$$$': 99,
+        'id': 1,
+        '@id': 'at-id',
+        '#id': 'hash-id',
+        'none': {'123': 'num'},
+        'records': [
+            {'id': 10, '@id': 20},
+            {'@id': 'twenty', 'id': 30},
+        ],
+    }
+
+    py_code = PyCodeGenerator(
+        file_contents=json.dumps(payload),
+        force_strings=True,
+    ).py_code
+
+    mod = _load_schema_module(tmp_path, '_dcw_sanitize_1', py_code)
+    try:
+        loaded = mod.Data.from_dict(payload)
+        assert loaded.to_dict() == payload
+    finally:
+        sys.modules.pop('_dcw_sanitize_1', None)

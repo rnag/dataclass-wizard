@@ -52,6 +52,7 @@ __all__ = [
 ]
 
 import json
+import keyword
 import re
 import textwrap
 from collections import defaultdict, deque
@@ -828,6 +829,53 @@ class JSONRootParser:
         return repr(self.model) + '\n'
 
 
+def _is_valid_identifier(name: str) -> bool:
+    return (
+        bool(name)
+        and bool(name.strip('_'))
+        and name.isidentifier()
+        and not keyword.iskeyword(name)
+        and name != '__debug__'
+    )
+
+
+def _sanitize_field_name(name: str) -> str:
+    sanitized = re.sub(r'\W+', '_', name).strip('_')
+    if not sanitized:
+        sanitized = 'field'
+    elif sanitized[0].isdigit() or not sanitized.isidentifier():
+        sanitized = f'field_{sanitized}'
+    if not sanitized.isidentifier():
+        ascii_only = re.sub(r'[^0-9A-Za-z_]+', '_', sanitized).strip('_')
+        sanitized = ascii_only or 'field'
+        if sanitized[0].isdigit():
+            sanitized = f'field_{sanitized}'
+    if keyword.iskeyword(sanitized) or sanitized == '__debug__':
+        sanitized = f'{sanitized}_'
+    return sanitized
+
+
+def _sanitize_class_name(name: str, default: str = 'Data') -> str:
+    if name:
+        candidate = to_pascal_case(name)
+        if _is_valid_identifier(candidate):
+            return candidate
+    cleaned = re.sub(r'\W+', '_', name).strip('_')
+    candidate = to_pascal_case(cleaned) if cleaned else default
+    if not candidate or not candidate.strip('_'):
+        candidate = default
+    elif candidate[0].isdigit() or not candidate.isidentifier():
+        candidate = f'{default}{candidate}'
+    if not candidate.isidentifier():
+        ascii_only = re.sub(r'[^0-9A-Za-z_]+', '_', candidate).strip('_')
+        candidate = to_pascal_case(ascii_only) if ascii_only else default
+        if candidate[0].isdigit():
+            candidate = f'{default}{candidate}'
+    if keyword.iskeyword(candidate) or candidate == '__debug__':
+        candidate = f'{candidate}_'
+    return candidate
+
+
 @dataclass
 class PyDataclassGenerator(metaclass=property_wizard):
 
@@ -843,6 +891,10 @@ class PyDataclassGenerator(metaclass=property_wizard):
         init=False,
         default_factory=lambda: defaultdict(TypeContainer)
     )
+    field_aliases: dict[str, str] = field(
+        init=False,
+        default_factory=dict
+    )
 
     @property
     def name(self):
@@ -851,7 +903,45 @@ class PyDataclassGenerator(metaclass=property_wizard):
     @name.setter
     def name(self, name: str):
         """Title case the name"""
-        self._name = to_pascal_case(name)
+        default_cls = 'Data' if self.is_root else 'NestedData'
+        self._name = _sanitize_class_name(name, default=default_cls)
+
+    def _next_available_field(self, base_name: str) -> str:
+        if base_name not in self.parsed_types:
+            return base_name
+        idx = 1
+        while True:
+            candidate = f'{base_name}_{idx}'
+            if candidate not in self.parsed_types:
+                return candidate
+            idx += 1
+
+    def _add_field_type(self, raw_key: str, typ: Any) -> None:
+        underscored = to_snake_case(raw_key)
+        if (
+            underscored == '_'
+            or _is_valid_identifier(underscored)
+        ):
+            if underscored not in self.field_aliases:
+                self.parsed_types[underscored].append(typ)
+                return
+            for existing_field, bound_alias in self.field_aliases.items():
+                if bound_alias == raw_key:
+                    self.parsed_types[existing_field].append(typ)
+                    return
+            field_name = self._next_available_field(underscored)
+            self.field_aliases[field_name] = raw_key
+            self.parsed_types[field_name].append(typ)
+            return
+
+        for existing_field, bound_alias in self.field_aliases.items():
+            if bound_alias == raw_key:
+                self.parsed_types[existing_field].append(typ)
+                return
+        base_name = _sanitize_field_name(underscored)
+        field_name = self._next_available_field(base_name)
+        self.field_aliases[field_name] = raw_key
+        self.parsed_types[field_name].append(typ)
 
     @classmethod
     def load_parsed(
@@ -864,22 +954,32 @@ class PyDataclassGenerator(metaclass=property_wizard):
         obj = cls({}, **constructor_kwargs)  # type: ignore[call-arg]
 
         for k, typ in parsed_types.items():
-            underscored_field = to_snake_case(k)
-            obj.parsed_types[underscored_field].append(typ)  # type: ignore[attr-defined]
+            obj._add_field_type(k, typ)  # type: ignore[attr-defined]
 
         return obj
 
     def __post_init__(self, data: JSONObject, nested_lvl: int):
+        used_nested_names: set[str] = {self.name}
 
         for k, v in data.items():
-            underscored_field = to_snake_case(k)
             typ = json_to_python_type(v)
 
             if typ is PyDataType.DICT:
-                typ = PyDataclassGenerator(  # type: ignore[assignment]
+                nested_gen = PyDataclassGenerator(
                     v, k,
                     nested_lvl=nested_lvl,
                 )
+                if not _is_valid_identifier(
+                    to_pascal_case(k) if k else ''
+                ):
+                    base_cls = nested_gen.name
+                    if base_cls in used_nested_names:
+                        idx = 1
+                        while f'{base_cls}{idx}' in used_nested_names:
+                            idx += 1
+                        nested_gen._name = f'{base_cls}{idx}'
+                used_nested_names.add(nested_gen.name)
+                typ = nested_gen  # type: ignore[assignment]
             elif typ is PyDataType.LIST:
                 nested_lvl += 1
                 typ = PyListGenerator(  # type: ignore[assignment]
@@ -887,7 +987,7 @@ class PyDataclassGenerator(metaclass=property_wizard):
                     nested_lvl=nested_lvl,
                 )
 
-            self.parsed_types[underscored_field].append(typ)
+            self._add_field_type(k, typ)
 
     def __or__(self, other):
         if not isinstance(other, PyDataclassGenerator):
@@ -896,11 +996,35 @@ class PyDataclassGenerator(metaclass=property_wizard):
                 f'actual_type: {type(other)}, object={other}')
 
         for k, v in other.parsed_types.items():
-            if k in self.parsed_types:
-                self.parsed_types[k] |= v
-
+            other_alias = other.field_aliases.get(k)
+            if other_alias is None and k not in self.field_aliases:
+                if k in self.parsed_types:
+                    self.parsed_types[k] |= v
+                else:
+                    self.parsed_types[k] = v
             else:
-                self.parsed_types[k] = v
+                target_alias = (
+                    other_alias if other_alias is not None else k
+                )
+                existing = next(
+                    (
+                        fk
+                        for fk, fa in self.field_aliases.items()
+                        if fa == target_alias
+                    ),
+                    None,
+                )
+                if existing is not None:
+                    self.parsed_types[existing] |= v
+                elif (
+                    target_alias in self.parsed_types
+                    and target_alias not in self.field_aliases
+                ):
+                    self.parsed_types[target_alias] |= v
+                else:
+                    target = self._next_available_field(k)
+                    self.field_aliases[target] = target_alias
+                    self.parsed_types[target] = v
 
         return self
 
@@ -932,7 +1056,13 @@ class PyDataclassGenerator(metaclass=property_wizard):
                 '"""', self.indent))
 
         for k, v in self.parsed_types.items():
-            line = f'{k}: {v}'
+            if k in self.field_aliases:
+                ModuleImporter.register_import_by_name(
+                    PACKAGE_NAME, 'Alias', level=2)
+                alias_repr = repr(self.field_aliases[k])
+                line = f'{k}: {v} = Alias({alias_repr})'
+            else:
+                line = f'{k}: {v}'
             wrapped_line = textwrap.indent(line, self.indent)
             parts.append(wrapped_line)
 
@@ -1018,8 +1148,14 @@ class PyListGenerator(metaclass=property_wizard):
     def name(self, name: Optional[str]):
         """Title case and singularize the name."""
         if name:
-            name = English.humanize(name)
-            name = English.singularize(name).replace(' ', '')
+            humanized = English.humanize(name)
+            singular = English.singularize(humanized).replace(' ', '')
+            default_cls = f'{to_pascal_case(self.default_name)}Item'
+            name = (
+                _sanitize_class_name(singular, default=default_cls)
+                if singular
+                else None
+            )
 
         self._name = name
 
