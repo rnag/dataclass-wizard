@@ -630,15 +630,17 @@ class TypeContainer(List[TypeContainerElements]):
         return self
 
     def __repr__(self):
-        """
-        Iteratively calls the `repr` method of all our model collection types.
-        """
+        return self._render({})
 
+    def _render(self, emitted):
+        """Render nested models using the definitions in this output only."""
         lines = []
 
         for typ in self:
             if isinstance(typ, (PyDataclassGenerator, PyListGenerator)):
-                lines.append(repr(typ))
+                code = '\n'.join(typ.get_lines(emitted))
+                if code:
+                    lines.append(code)
 
         return '\n'.join(lines)
 
@@ -904,7 +906,10 @@ class PyDataclassGenerator(metaclass=property_wizard):
 
         return self
 
-    def get_lines(self) -> List[str]:
+    def get_lines(self, emitted=None) -> list[str]:
+        if emitted is None:
+            emitted = {}
+
         if self.is_root:
             ModuleImporter.register_import_by_name(
                 PACKAGE_NAME, 'JSONWizard', level=2)
@@ -915,7 +920,6 @@ class PyDataclassGenerator(metaclass=property_wizard):
         class_parts = ['@dataclass',
                        class_name]
         parts = []
-        nested_parts = []
 
         # noinspection PyUnresolvedReferences
         if Globals.insert_comments:  # type: ignore[union-attr]
@@ -936,18 +940,22 @@ class PyDataclassGenerator(metaclass=property_wizard):
             wrapped_line = textwrap.indent(line, self.indent)
             parts.append(wrapped_line)
 
-            nested_part = repr(v)
+        class_parts.extend(parts or [textwrap.indent('pass', self.indent)])
+
+        # Compare with the latest binding so that A, B, A still ends in A.
+        definition = tuple(class_parts)
+        if emitted.get(self.name) == definition:
+            class_parts = []
+        else:
+            emitted[self.name] = definition
+
+        # A repeated parent can still introduce a different nested schema.
+        for v in self.parsed_types.values():
+            nested_part = v._render(emitted)
             if nested_part:
-                nested_parts.append(nested_part)
-
-        for part in nested_parts:
-            parts.append('\n')
-            parts.append(part)
-
-        if not parts:
-            parts = [textwrap.indent('pass', self.indent)]
-
-        class_parts.extend(parts)
+                if class_parts:
+                    class_parts.append('\n')
+                class_parts.append(nested_part)
 
         return class_parts
 
@@ -1107,26 +1115,28 @@ class PyListGenerator(metaclass=property_wizard):
 
         return self
 
-    def get_lines(self) -> List[str]:
+    def get_lines(self, emitted=None) -> list[str]:
+        if emitted is None:
+            emitted = {}
 
         lines = []
 
         if self.root:
-            lines.append(repr(self.root))
+            lines.extend(self.root.get_lines(emitted))
 
         else:
             if self.model:
-                lines.append(repr(self.model))
+                lines.extend(self.model.get_lines(emitted))
 
             for t in self.parsed_types:
                 if isinstance(t, PyListGenerator):
-                    code = repr(t)
+                    code = '\n'.join(t.get_lines(emitted))
                     if code:
                         # Only if our list already has a dataclass, append
                         # a newline. This should add the proper number of
                         # spaces, in a case like below.
                         #   [{"another_Key":  "value"}, [{"key":  "value"}]]
-                        if self.model:
+                        if lines and self.model:
                             lines.append('\n')
                         lines.append(code)
 
